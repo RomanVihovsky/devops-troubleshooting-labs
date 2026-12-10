@@ -1,0 +1,289 @@
+#!/usr/bin/env bash
+# azure-labs - Azure platform engineering on a REAL subscription: a 16-week Bicep-first course and
+# break/fix incidents. Costs money: read PLAN.md §2.5 and §9 first. Run `./lab help` for usage.
+set -euo pipefail
+LAB_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=lib/common.sh
+source "$LAB_DIR/lib/common.sh"
+# shellcheck source=lib/az.sh
+source "$LAB_DIR/lib/az.sh"
+# shellcheck source=lib/fetch.sh
+source "$LAB_DIR/lib/fetch.sh"
+# shellcheck source=lib/cost.sh
+source "$LAB_DIR/lib/cost.sh"
+# shellcheck source=lib/spike.sh
+source "$LAB_DIR/lib/spike.sh"
+azlab_env
+
+usage() {
+  cat <<EOF
+${C_BOLD}azure-labs${C_0} - Azure platform engineering on a real, disposable subscription (it costs money)
+
+  ./lab tools                 once: pinned az CLI, Bicep, jq, ShellCheck into cache/ (checksum-verified)
+  ./lab login [--tenant T]    device-code sign-in; az config lives in .state/azure (~/.azure is never read)
+  ./lab init --subscription ID --email E [--region R] [--budget N] [--tag-subscription]
+                              pick the lab subscription; --tag-subscription marks it azlab=disposable
+  ./lab bootstrap [--no-budget]   lab RGs, workspace, action group, deployer identity, reaper, budget
+  ./lab doctor                tools, sign-in, guard, config, providers, bootstrap, reaper, budget, leftovers
+  ./lab status                config and every stack in the lab RGs, with its expiry
+  ./lab cost estimate [region] | compare <r1> <r2>.. | leftovers [--all]
+                              list prices for the region / everything still billing in the subscription
+  ./lab spike <gate>          Phase 0 gates: env quota prices mgmt observe flowlog reaper fw vpn edge [sku] | clean | report
+  ./lab console <vm> [rg]     serial console (out of band; break-glass user azlab, password in .state/breakglass)
+  ./lab env | sh              exports for your own shell / a subshell with the lab's az, bicep, jq
+  ./lab down [--all]          delete every course stack (--all: also the bootstrap) and list leftovers
+
+  -y on any command answers its confirmations. Phase 1 adds: list, start, ticket, hint, verify, probe, matrix ...
+EOF
+}
+
+# -y anywhere = LAB_YES
+args=()
+for a in "$@"; do if [ "$a" = -y ]; then export LAB_YES=1; else args+=("$a"); fi; done
+set -- "${args[@]+"${args[@]}"}"
+
+# ------------------------------------------------------------- account ------
+cmd_tools() { install_tools; }
+
+cmd_login() {
+  need_tools
+  local tenant=()
+  [ "${1:-}" = --tenant ] && tenant=(--tenant "$2")
+  info "Sign in with a device code. Open the URL shown, enter the code, sign in as the subscription owner."
+  az login --use-device-code --allow-no-subscriptions "${tenant[@]}" -o none
+  az account list --query "[].{name:name, id:id, state:state, tenant:tenantId, default:isDefault}" -o table
+  ok "signed in as $(az account show --query user.name -o tsv) - next: ./lab init --subscription <id> --email <e> --tag-subscription (region: $AZLAB_REGION_DEFAULT)"
+}
+
+cmd_init() {
+  need_tools; signed_in || die "not signed in - ./lab login"
+  local sub="${AZLAB_SUBSCRIPTION_ID:-}" region="${AZLAB_REGION:-$AZLAB_REGION_DEFAULT}" email="${AZLAB_ALERT_EMAIL:-}"
+  local budget="${AZLAB_BUDGET:-$AZLAB_BUDGET_DEFAULT}" tag='' name
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --subscription) sub=$2; shift 2 ;;
+      --region) region=$2; shift 2 ;;
+      --email) email=$2; shift 2 ;;
+      --budget) budget=$2; shift 2 ;;
+      --tag-subscription) tag=1; shift ;;
+      *) die "unknown option $1" ;;
+    esac
+  done
+  if [ -z "$sub" ]; then
+    az account list --query "[].{name:name, id:id, state:state}" -o table
+    die "pass --subscription <id> (a DISPOSABLE subscription - see PLAN.md decision D1)"
+  fi
+  az account set --subscription "$sub" || die "cannot select subscription $sub"
+  name=$(az account show --query name -o tsv)
+  save_config AZLAB_SUBSCRIPTION_ID "$(az account show --query id -o tsv)"
+  save_config AZLAB_TENANT_ID "$(az account show --query tenantId -o tsv)"
+  if [ -n "$region" ]; then
+    az account list-locations --query "[?name=='$region'].name" -o tsv | grep -qx "$region" || die "unknown region $region"
+    [[ " $AZLAB_REGION_CANDIDATES " == *" $region "* ]] || warn "$region is not one of the checked candidates ($AZLAB_REGION_CANDIDATES)"
+    save_config AZLAB_REGION "$region"
+  fi
+  [ -n "$email" ] && save_config AZLAB_ALERT_EMAIL "$email"
+  save_config AZLAB_BUDGET "$budget"
+  if [ -n "$tag" ] && [ "$(sub_tag azlab)" != disposable ]; then
+    warn "azure-labs creates, breaks and deletes resources in this subscription and may run up costs."
+    confirm "Tag subscription '$name' ($AZLAB_SUBSCRIPTION_ID) with azlab=disposable?" || die "not tagged"
+    az tag update --resource-id "/subscriptions/$AZLAB_SUBSCRIPTION_ID" --operation merge --tags azlab=disposable -o none
+  fi
+  ok "lab subscription: $name ($AZLAB_SUBSCRIPTION_ID) · region ${AZLAB_REGION:-unset} · budget $AZLAB_BUDGET"
+  if [ "$(sub_tag azlab)" = disposable ]; then ok "guard: tag azlab=disposable present"
+  else warn "guard: tag azlab=disposable missing - nothing will deploy until you add it (--tag-subscription)"; fi
+}
+
+wait_providers() { # wait_providers <max_s> <ns...>
+  local max=$1 t0=$SECONDS p left; shift
+  while :; do
+    left=()
+    for p in "$@"; do [ "$(az provider show -n "$p" --query registrationState -o tsv)" = Registered ] || left+=("$p"); done
+    [ ${#left[@]} -eq 0 ] && return 0
+    [ $((SECONDS - t0)) -ge "$max" ] && { warn "still registering: ${left[*]}"; return 1; }
+    sleep 15
+  done
+}
+
+cmd_bootstrap() {
+  require_guard
+  local budget=true p out f
+  [ "${1:-}" = --no-budget ] && budget=false
+  [ -n "${AZLAB_REGION:-}" ] && [ -n "${AZLAB_ALERT_EMAIL:-}" ] || die "./lab init --region <r> --email <e> first"
+  info "Registering resource providers (subscription-scoped, needs Owner/Contributor)"
+  for p in $AZLAB_PROVIDERS; do
+    [ "$(az provider show -n "$p" --query registrationState -o tsv 2>/dev/null)" = Registered ] ||
+      az provider register --namespace "$p" -o none
+  done
+  wait_providers 900 Microsoft.Logic Microsoft.Insights Microsoft.OperationalInsights Microsoft.ManagedIdentity \
+    Microsoft.Consumption Microsoft.Network || die "providers not ready - re-run ./lab bootstrap in a few minutes"
+  cat <<EOF
+Bootstrap (subscription-scoped deployment stack '$AZLAB_BOOTSTRAP_STACK', region $AZLAB_REGION):
+  - resource groups rg-azlab-{$(tr ' ' , <<<"$AZLAB_RG_SHORT")}
+  - rg-azlab-platform: Log Analytics (0.2 GB/day cap), action group -> $AZLAB_ALERT_EMAIL,
+    identity id-azlab-deploy, Logic App reaper (hourly)
+  - Contributor for the identity and the reaper on the course RGs (not on the subscription)
+  - budget $AZLAB_BUDGET/month, alerts at 50/80/100 % actual and 100 % forecast ($budget)
+EOF
+  confirm "Deploy it?" || die "cancelled"
+  f=$(params_file bootstrap "$(jq -nc --arg l "$AZLAB_REGION" --arg e "$AZLAB_ALERT_EMAIL" --argjson b "$AZLAB_BUDGET" \
+      --arg d "$(date -u +%Y-%m-01)" --argjson c "$budget" \
+      '{"$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#", contentVersion: "1.0.0.0",
+        parameters: {location: {value: $l}, alertEmail: {value: $e}, budgetAmount: {value: $b},
+                     budgetStartDate: {value: $d}, createBudget: {value: $c}}}')")
+  T=0; local t0=$SECONDS
+  az stack sub create --name "$AZLAB_BOOTSTRAP_STACK" --location "$AZLAB_REGION" \
+    --template-file "$(hostpath "$LAB_DIR/infra/bootstrap/main.bicep")" --parameters "@$f" \
+    --action-on-unmanage detachAll --deny-settings-mode none --tags azlab:managed=true --yes -o none ||
+    die "bootstrap failed (if the budget is the problem: ./lab bootstrap --no-budget)"
+  out=$(az stack sub show --name "$AZLAB_BOOTSTRAP_STACK" --query outputs -o json)
+  save_config AZLAB_SUFFIX "$(jq -r .suffix.value <<<"$out")"
+  save_config AZLAB_LAW_ID "$(jq -r .workspaceId.value <<<"$out")"
+  save_config AZLAB_LAW_CUSTOMER_ID "$(jq -r .workspaceCustomerId.value <<<"$out")"
+  save_config AZLAB_ACTION_GROUP_ID "$(jq -r .actionGroupId.value <<<"$out")"
+  save_config AZLAB_DEPLOYER_ID "$(jq -r .deployerId.value <<<"$out")"
+  save_config AZLAB_DEPLOYER_CLIENT_ID "$(jq -r .deployerClientId.value <<<"$out")"
+  save_config AZLAB_REAPER_ID "$(jq -r .reaperId.value <<<"$out")"
+  ok "bootstrap done in $(dur $((SECONDS - t0))) · suffix $AZLAB_SUFFIX · next: ./lab doctor"
+}
+
+# ------------------------------------------------------------- inspect ------
+cmd_doctor() {
+  local bad=0 v p missing=() n
+  fail() { warn "$*"; bad=1; }
+  if have_tools; then
+    v=$(az version -o json 2>/dev/null | jq -r '."azure-cli"' || true)
+    if [ "$v" = "$AZ_CLI_VERSION" ]; then ok "az $v"; else fail "az $v (want $AZ_CLI_VERSION) - ./lab tools"; fi
+    v=$(bicep --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+    if [ "$v" = "$BICEP_VERSION" ]; then ok "bicep $v (az uses it: bicep.use_binary_from_path)"; else fail "bicep $v (want $BICEP_VERSION)"; fi
+    ok "jq $(jq --version) · platform: $( [ -n "$IS_WIN" ] && echo 'Git Bash on Windows' || echo Linux)"
+  else
+    fail "tools missing - ./lab tools"; return 1
+  fi
+  if ! signed_in; then fail "not signed in - ./lab login"; return 1; fi
+  ok "signed in as $(az account show --query user.name -o tsv) (config: .state/azure)"
+  if [ -z "${AZLAB_SUBSCRIPTION_ID:-}" ]; then fail "no lab subscription - ./lab init"; return 1; fi
+  if ( require_guard ) >/dev/null 2>&1; then ok "guard: $AZLAB_SUBSCRIPTION_ID is the lab's and tagged azlab=disposable"
+  else fail "guard refuses: $( ( require_guard ) 2>&1 | tail -1)"; return 1; fi
+  GUARD_OK=1
+  for v in AZLAB_REGION AZLAB_ALERT_EMAIL AZLAB_BUDGET; do
+    if [ -n "${!v:-}" ]; then ok "$v=${!v}"; else fail "$v unset - ./lab init"; fi
+  done
+  for p in $AZLAB_PROVIDERS; do
+    [ "$(az provider show -n "$p" --query registrationState -o tsv 2>/dev/null)" = Registered ] || missing+=("$p")
+  done
+  if [ ${#missing[@]} -eq 0 ]; then ok "providers: all registered"; else warn "providers not registered: ${missing[*]} (./lab bootstrap)"; fi
+  v=$(az stack sub show --name "$AZLAB_BOOTSTRAP_STACK" --query provisioningState -o tsv 2>/dev/null || echo missing)
+  if [ "$v" = succeeded ] || [ "$v" = Succeeded ]; then ok "bootstrap stack: $v (suffix ${AZLAB_SUFFIX:-?})"
+  else fail "bootstrap stack: $v - ./lab bootstrap"; fi
+  if [ -n "${AZLAB_REAPER_ID:-}" ]; then
+    v=$(az resource show --ids "$AZLAB_REAPER_ID" --query properties.state -o tsv 2>/dev/null || echo missing)
+    if [ "$v" = Enabled ]; then ok "reaper: Enabled (hourly)"; else fail "reaper: $v"; fi
+  fi
+  v=$(az rest --method get --url "$ARM/subscriptions/$AZLAB_SUBSCRIPTION_ID/providers/Microsoft.Consumption/budgets/budget-azlab?api-version=2026-06-01" \
+      --query "properties.amount" -o tsv 2>/dev/null || echo missing)
+  if [ "$v" != missing ]; then ok "budget: $v/month"; else warn "budget: missing (bootstrap --no-budget, or not supported by this offer)"; fi
+  n=$(arg "resources | where type in~ ($(metered_kql_list)) and resourceGroup != 'rg-azlab-platform' | count" | jq -r '.[0].Count // 0')
+  if [ "$n" = 0 ]; then ok "nothing billing outside the platform RG"; else warn "$n billable resources outside the platform RG (./lab cost leftovers)"; fi
+  return $bad
+}
+
+cmd_status() {
+  require_guard
+  echo "subscription $AZLAB_SUBSCRIPTION_ID · region $AZLAB_REGION · suffix ${AZLAB_SUFFIX:-?}"
+  local s rg name exp st left
+  for s in $AZLAB_RG_SHORT; do
+    rg=$(rgn "$s")
+    while IFS=$'\t' read -r name exp st; do
+      [ -n "$name" ] || continue
+      left=''
+      if [ "$exp" != - ]; then left=" (expires $exp, $(( ($(date -u -d "$exp" +%s) - $(date +%s)) / 60 )) min left)"; fi
+      printf '  %-18s %-16s %-10s%s\n' "$rg" "$name" "$st" "$left"
+    done < <(stacks_in "$rg")
+  done
+}
+
+cmd_cost() {
+  local sub=${1:-}; shift || true
+  case $sub in
+    estimate) need_tools; cost_estimate "$@" ;;
+    compare) need_tools; cost_compare "$@" ;;
+    leftovers) require_guard; cost_leftovers "$@" ;;
+    *) die "usage: ./lab cost estimate [region] | compare <r1> <r2>.. | leftovers [--all]" ;;
+  esac
+}
+
+cmd_console() {
+  require_guard
+  [ $# -ge 1 ] || die "usage: ./lab console <vm> [rg]"
+  info "Serial console of $1 (user azlab, password: cat .state/breakglass). Leave with Ctrl+] then q."
+  AZURE_EXTENSION_USE_DYNAMIC_INSTALL=yes_prompt az serial-console connect -g "${2:-$SPIKE_RG}" -n "$1"
+}
+
+cmd_env() {
+  cat <<EOF
+export PATH="$CACHE_DIR/bin:$( [ -z "$IS_WIN" ] && echo "$AZ_HOME/bin:")\$PATH"
+export AZURE_CONFIG_DIR="$AZURE_CONFIG_DIR" MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+export AZURE_CORE_COLLECT_TELEMETRY=false AZURE_BICEP_USE_BINARY_FROM_PATH=true AZURE_BICEP_CHECK_VERSION=false
+EOF
+  [ -n "$IS_WIN" ] && echo "az() { \"$AZ_PY\" -IBm azure.cli \"\$@\"; }"
+  return 0
+}
+
+cmd_sh() {
+  need_tools
+  { echo '[ -f ~/.bashrc ] && source ~/.bashrc'; cmd_env
+    # shellcheck disable=SC2016 # written literally into the rcfile
+    printf '%s\n' 'PS1='"'"'\[\e[36m\](azlab)\[\e[0m\] \w \$ '"'"
+    echo "cd \"$LAB_DIR\""
+    echo "echo \"az $AZ_CLI_VERSION · bicep $BICEP_VERSION · subscription ${AZLAB_SUBSCRIPTION_ID:-unset} · exit to leave\""
+  } > "$STATE_DIR/bashrc"
+  exec bash --rcfile "$STATE_DIR/bashrc" -i
+}
+
+cmd_down() {
+  require_guard
+  local all='' s rg name todo=()
+  [ "${1:-}" = --all ] && all=1
+  for s in $AZLAB_RG_SHORT; do
+    [ "$s" = platform ] && continue
+    rg=$(rgn "$s")
+    while IFS=$'\t' read -r name _; do [ -n "$name" ] && todo+=("$rg/$name"); done < <(stacks_in "$rg")
+  done
+  if [ ${#todo[@]} -gt 0 ]; then
+    printf '  %s\n' "${todo[@]}"
+    confirm "Delete these ${#todo[@]} stack(s) and everything they manage?" || die "cancelled"
+    for s in "${todo[@]}"; do info "deleting $s"; stack_down "${s%%/*}" "${s#*/}" || warn "failed: $s"; done
+  else
+    ok "no course stacks"
+  fi
+  if [ -n "$all" ]; then
+    confirm "Also delete the bootstrap: every rg-azlab-* group, the workspace, the reaper, the identity and the budget?" || die "cancelled"
+    az stack sub delete --name "$AZLAB_BOOTSTRAP_STACK" --action-on-unmanage deleteAll --yes -o none
+    ok "bootstrap deleted"
+  fi
+  cost_leftovers
+}
+
+phase1() { die "'$1' arrives in Phase 1 (see PLAN.md §10)"; }
+
+# ----------------------------------------------------------------- main -----
+cmd=${1:-help}; shift || true
+case $cmd in
+  tools|build) cmd_tools ;;
+  login) cmd_login "$@" ;;
+  init) cmd_init "$@" ;;
+  bootstrap) cmd_bootstrap "$@" ;;
+  doctor) cmd_doctor ;;
+  status|st) cmd_status ;;
+  cost) cmd_cost "$@" ;;
+  spike) cmd_spike "$@" ;;
+  console) cmd_console "$@" ;;
+  env) cmd_env ;;
+  sh) cmd_sh ;;
+  down) cmd_down "$@" ;;
+  list|ls|start|ticket|hint|verify|diff|solution|solve|reset|stop|selftest|probe|matrix|checkpoint|addon|grade|practical|final|kpi|progress)
+    phase1 "$cmd" ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 1 ;;
+esac

@@ -10,6 +10,11 @@
 /ansible-lab/workspace/
 # kubernetes-lab: workspace/<ID> "as found" copies (own .git) and the lab/gitops clone
 /kubernetes-lab/workspace/
+# azure-labs: the course repo clone (Azure Repos azlab-platform, own .git)
+/azure-labs/workspace/
+# azure-labs: the course PDF (plan D10, never committed) and the printed hint sheet (source: docs/hints-phase0.html)
+/Azure-Platform-Engineer-Education-Plan.pdf
+/azure-labs/HINTS-*.pdf
 
 # Terraform / Terragrunt runtime artefacts (if a lab is run in place)
 # Do NOT ignore *.tfvars or override.tf: the scenarios ship them as fixtures.
