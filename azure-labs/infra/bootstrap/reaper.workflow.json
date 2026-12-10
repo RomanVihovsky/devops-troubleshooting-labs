@@ -1,0 +1,56 @@
+{
+  "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "subscriptionId": { "type": "String" },
+    "resourceGroups": { "type": "Array" }
+  },
+  "triggers": {
+    "Recurrence": {
+      "type": "Recurrence",
+      "recurrence": { "frequency": "Hour", "interval": 1 }
+    }
+  },
+  "actions": {
+    "For_each_rg": {
+      "type": "Foreach",
+      "foreach": "@parameters('resourceGroups')",
+      "runtimeConfiguration": { "concurrency": { "repetitions": 1 } },
+      "actions": {
+        "List_stacks": {
+          "type": "Http",
+          "inputs": {
+            "method": "GET",
+            "uri": "@{concat('https://management.azure.com/subscriptions/', parameters('subscriptionId'), '/resourceGroups/', items('For_each_rg'), '/providers/Microsoft.Resources/deploymentStacks?api-version=2024-03-01')}",
+            "authentication": { "type": "ManagedServiceIdentity", "audience": "https://management.azure.com/" }
+          }
+        },
+        "Expired": {
+          "type": "Query",
+          "runAfter": { "List_stacks": ["Succeeded"] },
+          "inputs": {
+            "from": "@coalesce(body('List_stacks')?['value'], json('[]'))",
+            "where": "@and(not(empty(item()?['tags']?['azlab:expires'])), less(ticks(item()?['tags']?['azlab:expires']), ticks(utcNow())))"
+          }
+        },
+        "Delete_expired": {
+          "type": "Foreach",
+          "foreach": "@body('Expired')",
+          "runAfter": { "Expired": ["Succeeded"] },
+          "actions": {
+            "Delete_stack": {
+              "type": "Http",
+              "operationOptions": "DisableAsyncPattern",
+              "inputs": {
+                "method": "DELETE",
+                "uri": "@{concat('https://management.azure.com', items('Delete_expired')?['id'], '?api-version=2024-03-01&unmanageAction.Resources=delete&unmanageAction.ResourceGroups=delete&unmanageAction.ManagementGroups=detach')}",
+                "authentication": { "type": "ManagedServiceIdentity", "audience": "https://management.azure.com/" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "outputs": {}
+}

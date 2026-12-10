@@ -1,0 +1,126 @@
+﻿<!DOCTYPE html>
+<!-- Source of HINTS-phase0.pdf (gitignored). Print: msedge --headless=new --no-pdf-header-footer --print-to-pdf=HINTS-phase0.pdf docs/hints-phase0.html -->
+<html lang="en"><head><meta charset="utf-8"><title>azure-labs: Phase 0 hint sheet</title>
+<style>
+@page { size: A4; margin: 14mm 14mm 14mm 14mm; }
+body { font: 10pt/1.38 "Segoe UI", Arial, sans-serif; color: #1d232b; margin: 0; }
+h1 { font-size: 19pt; margin: 0 0 2px; color: #0b4f8a; }
+.sub { color: #5b6773; margin: 0 0 10px; }
+h2 { font-size: 12.5pt; color: #0b4f8a; border-bottom: 1.5px solid #0b4f8a; padding-bottom: 2px; margin: 16px 0 7px; page-break-after: avoid; }
+h3 { font-size: 10.5pt; margin: 10px 0 4px; }
+code, pre { font-family: Consolas, "Cascadia Mono", monospace; font-size: 9pt; }
+code { background: #eef2f6; padding: 0 3px; border-radius: 3px; }
+pre { background: #f3f6f9; border-left: 3px solid #0b4f8a; padding: 6px 9px; margin: 5px 0 8px; white-space: pre-wrap; page-break-inside: avoid; }
+table { border-collapse: collapse; width: 100%; margin: 4px 0 8px; page-break-inside: avoid; }
+th, td { border: 1px solid #cfd7df; padding: 3px 6px; vertical-align: top; text-align: left; }
+th { background: #e6edf4; font-size: 9pt; }
+td { font-size: 9pt; }
+.box { border: 1px solid #cfd7df; border-radius: 5px; padding: 6px 10px; margin: 7px 0; page-break-inside: avoid; }
+.warn { background: #fff5e6; border-color: #e8b15c; }
+.ok { background: #eef8f0; border-color: #8cc79a; }
+ol, ul { margin: 3px 0 6px; padding-left: 20px; }
+li { margin: 2px 0; }
+.cb li { list-style: none; margin-left: -16px; }
+.cb li::before { content: "\2610  "; font-size: 11pt; }
+.two { display: flex; gap: 12px; } .two > div { flex: 1; }
+.small { font-size: 8.5pt; color: #5b6773; }
+.pb { page-break-before: always; }
+</style></head><body>
+
+<h1>azure-labs &middot; Phase 0 hint sheet</h1>
+<p class="sub">What you do, what I run, what costs money, and what to do when something breaks. Region <b>northeurope</b> &middot; Phase 0 cap <b>$5</b> &middot; budget <b>$60/month</b> &middot; 10 Dec 2026</p>
+
+<h2>1. Your part, before any cloud step</h2>
+<ul class="cb">
+<li><b>A disposable Azure subscription</b>, used for nothing else. Best: one with a <b>spending limit</b> (Visual Studio subscriber credits or the Azure free account), because a budget only <i>alerts</i>; a spending limit <i>stops</i> spend. Pay-as-you-go works too, but has no hard stop.</li>
+<li><b>You are Owner</b> on it. Bootstrap creates role assignments, so Contributor is not enough.</li>
+<li>Prefer <b>its own tenant</b>, not your work tenant. Corporate tenants often block device-code sign-in, subscription-scope policy or role assignments.</li>
+<li><b>Azure DevOps org</b> at <code>dev.azure.com</code>, connected to the <b>same Microsoft Entra tenant</b> as the subscription. Create one project; the repo <code>azlab-platform</code> comes later (Phase 1).</li>
+<li>Optional, week 0: request the <b>free Microsoft-hosted parallel job</b> grant for the org. Approval takes days; the lab uses a self-hosted agent until then.</li>
+<li>Decide on an <b>alert e-mail address</b> for the budget and action group. You type it in; I never guess it.</li>
+</ul>
+<div class="box ok"><b>Then send me:</b> the subscription ID, the alert address, and &ldquo;OK to tag the subscription&rdquo; (tag <code>azlab=disposable</code>). That's all I need.</div>
+
+<h2>2. The sequence (in Git Bash, folder <code>azure-labs/</code>)</h2>
+<table>
+<tr><th style="width:36%">Command</th><th>What happens</th><th style="width:15%">Who</th></tr>
+<tr><td><code>./lab tools</code></td><td>Already done. Pinned az 2.93.0, Bicep 0.49.2, jq, ShellCheck in <code>cache/</code> (checksum-checked, gitignored).</td><td>done</td></tr>
+<tr><td><code>./lab login</code></td><td>Device-code sign-in. I start it and give you a code; you open <code>microsoft.com/devicelogin</code>, enter it, and sign in. Tokens live in <code>.state/azure</code>; <code>~/.azure</code> is never read.</td><td>me starts, <b>you</b> sign in</td></tr>
+<tr><td><code>./lab init --subscription ID --email E --tag-subscription</code></td><td>Writes <code>.state/config</code>, region defaults to northeurope, asks before tagging the subscription.</td><td>me, with your answers</td></tr>
+<tr><td><code>./lab bootstrap</code></td><td>Registers providers (slow the first time), then one subscription stack: 8 <code>rg-azlab-*</code> groups, Log Analytics (0.2 GB/day cap), action group, deployer identity, hourly reaper, $60 budget.</td><td>me</td></tr>
+<tr><td><code>./lab doctor</code></td><td>Health check: tools, sign-in, guard, providers, bootstrap, reaper, budget, leftovers.</td><td>anyone</td></tr>
+<tr><td><code>./lab spike &lt;gate&gt;</code></td><td>The Phase 0 experiments (section 3). Results go to <code>.state/spike/results.tsv</code> and PLAN.md &sect;13.</td><td>me</td></tr>
+<tr><td><code>./lab spike clean</code> &rarr; <code>./lab cost leftovers</code></td><td>Delete every spike resource, then prove nothing metered is left.</td><td>me</td></tr>
+</table>
+
+<h2>3. Phase 0 gates: what each proves</h2>
+<table>
+<tr><th style="width:13%">Gate</th><th>Question it answers</th><th style="width:22%">Cost / time</th></tr>
+<tr><td><code>env</code></td><td>Is az isolated (<code>AZURE_CONFIG_DIR</code>) and does the subscription guard refuse an untagged subscription? (a)</td><td>free</td></tr>
+<tr><td><code>quota</code></td><td>Enough vCPU quota for B2ats_v2 in northeurope? Pins the Ubuntu 24.04 image version. (j)</td><td>free</td></tr>
+<tr><td><code>prices</code></td><td>Current list prices (already PASS). (k)</td><td>free</td></tr>
+<tr><td><code>mgmt</code></td><td>Do Run Command and serial console still work behind a deny-all NSG and a 0/0 route to nowhere? (b)</td><td>cents, ~10 min</td></tr>
+<tr><td><code>observe</code></td><td>How long until a syslog line shows up in Log Analytics? Sets real ticket windows. (h)</td><td>cents, up to 25 min</td></tr>
+<tr><td><code>flowlog</code></td><td>Does <code>cost leftovers</code> see hidden NetworkWatcherRG children? (g)</td><td>cents</td></tr>
+<tr><td><code>reaper</code></td><td>Does the hourly Logic App delete an expired stack? (f)</td><td>~free, &le; 1 h wait</td></tr>
+<tr style="color:#8a949e"><td><code>fw</code></td><td><b>Skipped now, runs at the start of Phase 2</b> (before W07): does Firewall Basic deploy in northeurope, and may it sit in a different RG than its VNet? (e)</td><td>~$0.40/h, ~10 min each way</td></tr>
+<tr><td><code>vpn</code></td><td>How long does VpnGw1AZ take to deploy and delete? (c)</td><td>$0.21/h, 30&ndash;45 min</td></tr>
+<tr style="color:#8a949e"><td><code>edge</code></td><td><b>Skipped now, runs at the start of Phase 4</b> (before W12): does Front Door Premium reach an App Service B1 via Private Link, with the direct URL blocked (403)? (d)</td><td>$330/month base, deleted same session</td></tr>
+<tr><td>ADO</td><td>Federated service connection with the user-assigned identity works (issuer/subject format). (i)</td><td>free</td></tr>
+</table>
+
+
+<h2>4. What costs money (and what doesn't)</h2>
+<div class="two"><div>
+<h3>Expensive if forgotten</h3>
+<table>
+<tr><th>Thing</th><th>If left running</th></tr>
+<tr><td>Front Door Premium</td><td>&asymp; $11/day, even disabled</td></tr>
+<tr><td>Firewall Basic</td><td>&asymp; $9.50/day (Standard &asymp; $30)</td></tr>
+<tr><td>VPN gateway VpnGw1AZ</td><td>&asymp; $5/day</td></tr>
+<tr><td>Bastion Standard</td><td>&asymp; $7/day</td></tr>
+<tr><td>Private endpoint</td><td>$7.30/month each</td></tr>
+</table>
+</div><div>
+<h3>Cheap or free</h3>
+<table>
+<tr><th>Thing</th><th>Price</th></tr>
+<tr><td>VM B2ats_v2 running</td><td>$0.0102/h</td></tr>
+<tr><td>OS disk E4 (also when stopped)</td><td>$2.40/month</td></tr>
+<tr><td>Public IP</td><td>$3.65/month</td></tr>
+<tr><td>Log Analytics</td><td>5 GB/month free</td></tr>
+<tr><td>VNets, NSGs, route tables, RGs</td><td>free</td></tr>
+</table>
+</div></div>
+<div class="box warn"><b>Safety nets, in order of strength:</b> spending limit (hard stop) &rarr; TTL tag <code>azlab:expires</code> + hourly reaper &rarr; VM auto-shutdown 20:00 UTC &rarr; $60 budget alerts at 50/80/100 % (alerts only, Cost Management lags 8&ndash;24 h) &rarr; <code>./lab cost leftovers</code>. The course should total &asymp; $80&ndash;150 over 16 weeks.</div>
+
+<h2>5. Rules the lab enforces</h2>
+<ul>
+<li><b>Subscription guard:</b> <code>./lab</code> acts only on the subscription in <code>.state/config</code> that also carries <code>azlab=disposable</code>.</li>
+<li>It deletes only <code>rg-azlab-*</code> resources and stacks tagged <code>azlab:managed=true</code>.</li>
+<li>No secrets in any repo. No SSH keys, no public IPs on VMs. The serial-console password is random and lives in <code>.state/breakglass</code>.</li>
+<li>Everything is a <b>deployment stack</b>: deleting the stack deletes what it made, and redeploying it removes strays.</li>
+<li>Management goes <b>out of band</b> (Run Command, serial console), never over the network you are breaking.</li>
+</ul>
+
+<h2>6. When something goes wrong</h2>
+<table>
+<tr><th style="width:36%">Symptom</th><th>Hint</th></tr>
+<tr><td>&ldquo;subscription is not tagged azlab=disposable&rdquo;ldquo;subscription &ldquo;subscription is not tagged azlab=disposable&rdquo;hellip; lacks the tag azlab=disposable&ldquo;subscription is not tagged azlab=disposable&rdquo;rdquo;</td><td>Rerun init with <code>--tag-subscription</code>, or add the tag in the portal on the subscription's Tags page.</td></tr>
+<tr><td>Login: device code refused / blocked</td><td>Conditional Access in a work tenant. Use a personal tenant, or <code>./lab login --tenant &lt;tenant-id&gt;</code> for the right directory.</td></tr>
+<tr><td>Bootstrap waits on &ldquo;Registering&rdquo;</td><td>Normal for a new subscription: provider registration can take several minutes. It retries every 5 s.</td></tr>
+<tr><td>Budget step fails</td><td>Some offer types don't support budgets. <code>./lab bootstrap --no-budget</code>, and lean on the spending limit.</td></tr>
+<tr><td>Role assignment &ldquo;AuthorizationFailed&rdquo;</td><td>You're not Owner (or User Access Administrator) on the subscription.</td></tr>
+<tr><td>Quota error for VMs</td><td>Request a vCPU increase for Standard BS family in northeurope (portal: Quotas). Free, often instant.</td></tr>
+<tr><td>Paths like <code>C:/Program Files/Git/...</code> in az errors</td><td>Git Bash path conversion. Use <code>./lab sh</code> or <code>eval "$(./lab env)"</code>; they set <code>MSYS_NO_PATHCONV=1</code>.</td></tr>
+<tr><td>Something still billing after a session</td><td><code>./lab cost leftovers --all</code>, then <code>./lab down</code>. Last resort: delete the <code>rg-azlab-*</code> group in the portal.</td></tr>
+<tr><td>Want to see what's up</td><td><code>./lab status</code> lists every stack with its expiry; <code>./lab doctor</code> checks everything.</td></tr>
+</table>
+
+<h2>7. Your own shell</h2>
+<pre>cd /f/DevOps/devops-troubleshooting-labs/azure-labs
+./lab sh                 # subshell with the lab's az, bicep, jq and isolated sign-in
+az account show -o table # inside it: you see the lab subscription only
+exit</pre>
+<p class="small">Tear-down for the whole lab: <code>./lab down --all</code> (also removes the bootstrap), then <code>./lab cost leftovers --all</code> should print nothing. Details: PLAN.md &sect;2.5 (guardrails), &sect;9 (costs), &sect;10 (gates), &sect;13 (results).</p>
+</body></html>

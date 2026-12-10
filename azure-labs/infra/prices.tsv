@@ -1,0 +1,20 @@
+# key	OData filter (Retail Prices API; region and priceType are added)	exclude regex (- = none)	global	note
+# Refined in Phase 0 against the live API. Tabs separate the columns.
+vm-b2ats_v2	serviceName eq 'Virtual Machines' and armSkuName eq 'Standard_B2ats_v2'	Windows|Spot|Low Priority|Cloud Services	0	each lab VM
+disk-e4	serviceName eq 'Storage' and productName eq 'Standard SSD Managed Disks' and skuName eq 'E4 LRS'	Operations|Mount	0	OS disk, bills while deallocated
+pip-standard	serviceName eq 'Virtual Network' and productName eq 'IP Addresses' and skuName eq 'Standard'	Basic|Global|Prefix	0	firewall, gateway
+private-endpoint	serviceName eq 'Virtual Network' and productName eq 'Virtual Network Private Link' and meterName eq 'Standard Private Endpoint'	-	1	per endpoint
+fw-basic	serviceName eq 'Azure Firewall' and skuName eq 'Basic'	Secured Virtual Hub	0	W07 window (not offered in every region)
+fw-standard	serviceName eq 'Azure Firewall' and skuName eq 'Standard'	Secured Virtual Hub	0	reference only
+vpngw1az	serviceName eq 'VPN Gateway' and skuName eq 'VpnGw1AZ'	-	0	W09 window
+afd-premium	serviceName eq 'Azure Front Door Service' and meterName eq 'Premium Base Fees'	-	1	W12-W13 window, billed hourly while the profile exists
+appsvc-b1	serviceName eq 'Azure App Service' and skuName eq 'B1' and contains(productName, 'Linux')	-	0	plan, W08+
+bastion-std	serviceName eq 'Azure Bastion' and skuName eq 'Standard'	-	0	optional addon
+law-ingest	serviceName eq 'Log Analytics' and contains(meterName, 'Data Ingestion')	-	0	first 5 GB/month free
+flowlogs	serviceName eq 'Network Watcher' and contains(meterName, 'Flow Log')	-	0	W06
+traffic-an	serviceName eq 'Network Watcher' and contains(meterName, 'Traffic Analytics')	-	1	W06 one run
+conn-monitor	serviceName eq 'Network Watcher' and contains(meterName, 'Connection Monitor')	-	0	W06
+acr-basic	serviceName eq 'Container Registry' and skuName eq 'Basic'	-	0	D7 registry
+private-dns	serviceName eq 'Azure DNS' and skuName eq 'Private' and meterName eq 'Private Zone'	-	1	privatelink zones (per zone per month)
+adf-mvnet	serviceName eq 'Azure Data Factory v2' and contains(meterName, 'Managed VNET')	-	0	W15
+logic-actions	serviceName eq 'Logic Apps' and contains(meterName, 'Action')	Standard|Integration	0	reaper

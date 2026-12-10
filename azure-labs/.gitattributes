@@ -1,0 +1,4 @@
+# Scripts run under bash (Linux or Git Bash on Windows): keep LF even with core.autocrlf=true
+* text=auto eol=lf
+*.png binary
+*.zip binary
